@@ -908,22 +908,6 @@ def test_the_executorch_setup_step_builds_without_pyyaml_installed(monkeypatch) 
 
 
 @pytest.mark.unit
-def test_required_setup_steps_fail_their_suite(monkeypatch) -> None:
-    """Failed ExecuTorch and CUDA-tile installs must fail the suite.
-
-    Their tests gate on optional dependencies, so a failed install would report success with the
-    thing under test absent. The other steps fail visibly on their own, so a flaky download there
-    should not fail a suite that would otherwise report honestly.
-    """
-    source = (REPO_ROOT / "tests/ci/runner.py").read_text(encoding="utf-8")
-    body = source[source.index('    for step in v["setup"]:') :]
-    body = body[: body.index('\n    print(f"==>')]
-    assert 'if step in {"executorch", "cuda-tile"}:' in body, body
-    assert body.count("return rc") == 1, body
-    assert "::warning::setup step" in body, body
-
-
-@pytest.mark.unit
 def test_the_supported_cuda_major_is_declared_once_per_place_that_needs_it():
     """Every declaration of the supported CUDA major must agree with the repository's own.
 
@@ -1434,35 +1418,48 @@ def test_source_pin_check_detects_removed_name_boundary(tmp_path, monkeypatch, p
 
 @pytest.mark.unit
 @pytest.mark.parametrize("setup_rc", [0, 7])
-def test_a_failed_setup_step_stops_the_suite(monkeypatch, tmp_path, setup_rc):
-    """A failed setup must stop before import-skipped tests can report a false pass."""
+@pytest.mark.parametrize(
+    "step,required",
+    [("executorch", True), ("cuda-tile", True), ("cutedsl", True), ("hub", False)],
+)
+def test_setup_failure_policy(monkeypatch, tmp_path, capsys, setup_rc, step, required):
+    """Required installs stop before skipped tests can pass; optional setup warns."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "tests"))
     from ci import runner
 
     monkeypatch.setenv("RUNNER_TEST_RESULTS_DIR", str(tmp_path))
+    setup_argv = runner._setup_commands(step)[0][0]
     calls: list[list[str]] = []
-
-    class Completed:
-        def __init__(self, argv):
-            # The setup step is the pip install; anything else is pytest, which must not run
-            # at all once setup has failed.
-            self.returncode = setup_rc if "pip" in argv else 0
 
     def record(argv, **kwargs):
         calls.append(argv)
-        return Completed(argv)
+        return types.SimpleNamespace(returncode=setup_rc if argv == setup_argv else 0)
 
     monkeypatch.setattr(runner.subprocess, "run", record)
-    suite = next(s for s in runner.SUITES if s.name == "executorch")
+    suite = runner.Suite(
+        "setup-test",
+        tier="l0",
+        lanes=("fast",),
+        setup=(step,),
+        follow=(("after.py",),),
+    )
     rc = runner.run_suite(suite, "standard")
 
-    assert rc == setup_rc, f"run_suite returned {rc}, expected {setup_rc}"
-    ran_pytest = any("pytest" in " ".join(argv) for argv in calls)
-    assert ran_pytest is (setup_rc == 0), (
-        "pytest ran even though a setup step failed"
-        if ran_pytest
-        else "pytest never ran even though every setup step succeeded"
-    )
+    stopped = required and setup_rc != 0
+    assert rc == (setup_rc if stopped else 0)
+    assert calls[0] == setup_argv
+    if stopped:
+        assert calls == [setup_argv]
+    else:
+        assert len(calls) == 3
+        assert "pytest" in calls[1]
+        assert "after.py" in calls[2]
+    output = capsys.readouterr().out
+    if setup_rc:
+        level = "error" if required else "warning"
+        assert f"::{level}::setup step {step!r} exited {setup_rc}" in output
+    else:
+        assert "::error::" not in output and "::warning::" not in output
 
 
 def _assert_development_lock_matches_pin(lock: dict, version: str) -> None:
